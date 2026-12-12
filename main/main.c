@@ -3,11 +3,13 @@
 #include <string.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <time.h>
 #include <sys/param.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
+#include "freertos/queue.h"
 
 #include "esp_system.h"
 #include "esp_log.h"
@@ -16,10 +18,12 @@
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
+#include "esp_sntp.h"
 #include "nvs_flash.h"
 #include "nvs.h"
 
 #include "driver/gpio.h"
+#include "driver/ledc.h"
 #include "driver/spi_master.h"
 #include "esp_camera.h"
 #include "esp_http_client.h"
@@ -36,15 +40,15 @@ static const char *TAG = "home_cam";
 // ĐỊNH NGHĨA CHÂN GPIO (HARDWARE PIN MAP - THEO SƠ ĐỒ THỰC TẾ)
 // =========================================================================
 // 1. Chân điều khiển Relay Output & Còi (Outputs)
-#define PIN_DOOR        21  // GPIO 21: RELAY2 (cửa) - Thay thế GPIO 21 (Chân 27 của U1)
+#define PIN_DOOR        21  // GPIO 21: RELAY2 (cửa)
 #define PIN_FAN         20  // GPIO 20: RELAY3 (quạt)
 #define PIN_LAMP        47  // GPIO 47: RELAY1 (đèn)
 #define PIN_BUZZER      48  // GPIO 48: Còi + LED tích hợp ESP32-S3-CAM
 
 // 2. Chân cảm biến đầu vào (Inputs)
-#define PIN_PIR         14  // GPIO 14: PIR (Digital - Cảm biến chuyển động)
+#define PIN_DOOR_SERVO  14  // GPIO 14: tín hiệu servo SG90
 #define PIN_GAS         2   // GPIO 2:  Cảm biến khí gas (Digital - ngõ ra DO)
-#define PIN_RAIN        1   // GPIO 1:  Cảm biến mưa (Digital)
+#define PIN_LIGHT       1   // GPIO 1:  Cảm biến ánh sáng (ngõ ra digital)
 #define PIN_DHT         19  // GPIO 19: Cảm biến nhiệt độ & độ ẩm DHT
 
 // 3. Chân giao tiếp SPI với Module RFID RC522
@@ -68,21 +72,32 @@ static char g_server_url[128] = DEFAULT_SERVER_URL;
 // Trạng thái các cảm biến
 static volatile bool g_pir_detected = false;
 static volatile bool g_gas_detected = false;
-static volatile bool g_rain_detected = false;
-static volatile bool g_sensor_3 = false; // Phản chiếu trạng thái rain/door
+static volatile bool g_light_detected = false;
 static volatile float g_temperature = 28.5f;
 static volatile float g_humidity = 65.0f;
 
 // Trạng thái thiết bị ngoại vi & điều khiển
 static volatile bool g_fan_on = false;
+static volatile bool g_fan_manual = false;
 static volatile bool g_door_unlocked = false;
 static volatile int64_t g_door_unlock_until = 0;
+static volatile int64_t g_servo_stop_at = 0;
 static volatile bool g_lamp_on = false;
 static volatile bool g_buzzer_on = false;
 static volatile bool g_buzzer_manual_override = false;
 static volatile bool g_rfid_enroll_mode = false;
+static volatile int g_rfid_scan_seq = 0;
+static volatile bool g_rfid_scan_sent = false;
 
-static int resp_len = 0;
+static QueueHandle_t s_rfid_event_queue = NULL;
+static TaskHandle_t s_rfid_probe_task_handle = NULL;
+static esp_timer_handle_t s_rfid_probe_timer = NULL;
+
+typedef struct {
+    char *buf;
+    int len;
+    int max_len;
+} http_resp_buf_t;
 
 // =========================================================================
 // KHAI BÁO NGUYÊN MẪU HÀM (PROTOTYPES)
@@ -94,12 +109,16 @@ static void init_wifi(void);
 static void load_server_config(void);
 
 static void control_task(void *pvParameters);
+static void rfid_probe_task(void *pvParameters);
 static void rfid_task(void *pvParameters);
 static void relay_discovery_task(void *pvParameters);
 static void server_sync_task(void *pvParameters);
+static void servo_command_task(void *pvParameters);
+static void servo_boot_task(void *pvParameters);
 static void camera_stream_task(void *pvParameters);
 
 static void apply_relay_outputs(void);
+static void servo_set_duty(uint32_t duty);
 static void read_sensors(void);
 static inline void set_pin_state(gpio_num_t pin, uint32_t level);
 
@@ -108,7 +127,6 @@ static uint8_t rc522_read_reg(uint8_t reg);
 static bool rc522_transceive(const uint8_t *send_data, int send_len, uint8_t *recv_data, int *recv_len);
 static bool rc522_read_uid(uint8_t *uid_out);
 static bool is_rfid_uid_authorized(const uint8_t *uid);
-static void save_rfid_uid_to_nvs(const uint8_t *uid);
 static void register_rfid_uid_to_server(const uint8_t *uid);
 static void save_server_url_to_nvs(const char *url);
 
@@ -136,6 +154,25 @@ static void apply_relay_outputs(void)
     set_pin_state(PIN_BUZZER, g_buzzer_on ? 1 : 0);
 }
 
+static void servo_set_duty(uint32_t duty)
+{
+    ESP_ERROR_CHECK(ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, duty));
+    ESP_ERROR_CHECK(ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1));
+}
+
+static void servo_boot_task(void *pvParameters)
+{
+    ESP_LOGI(TAG, "Startup servo sweep: CCW then return");
+    servo_set_duty(696); // CCW pulse, approximately 1.7 ms
+    vTaskDelay(pdMS_TO_TICKS(260));
+    servo_set_duty(614); // neutral/stop
+    vTaskDelay(pdMS_TO_TICKS(300));
+    servo_set_duty(532); // reverse pulse, approximately 1.3 ms
+    vTaskDelay(pdMS_TO_TICKS(260));
+    servo_set_duty(614); // neutral/stop at the starting position
+    vTaskDelete(NULL);
+}
+
 static void init_pins(void)
 {
     // Reset các chân output về trạng thái sạch (ngắt mọi chức năng RTC/ADC phụ)
@@ -160,15 +197,37 @@ static void init_pins(void)
     gpio_set_drive_capability(PIN_LAMP, GPIO_DRIVE_CAP_3);
     gpio_set_drive_capability(PIN_BUZZER, GPIO_DRIVE_CAP_3);
 
-    // Cấu hình các chân Input (PIR, Gas, Rain, DHT)
-    gpio_config_t inputs = {
-        .pin_bit_mask = (1ULL << PIN_PIR) | (1ULL << PIN_GAS) | (1ULL << PIN_RAIN) | (1ULL << PIN_DHT),
+    // GPIO14 điều khiển servo; chỉ cấu hình Gas là đầu vào kéo xuống.
+    gpio_config_t inputs_pd = {
+        .pin_bit_mask = (1ULL << PIN_GAS),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_ENABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&inputs_pd));
+
+    // Cấu hình các chân Input mức kéo lên (cảm biến sáng/tối, DHT)
+    gpio_config_t inputs_pu = {
+        .pin_bit_mask = (1ULL << PIN_LIGHT) | (1ULL << PIN_DHT),
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
-    ESP_ERROR_CHECK(gpio_config(&inputs));
+    ESP_ERROR_CHECK(gpio_config(&inputs_pu));
+
+    ledc_timer_config_t servo_timer = {
+        .speed_mode = LEDC_LOW_SPEED_MODE, .duty_resolution = LEDC_TIMER_13_BIT,
+        .timer_num = LEDC_TIMER_1, .freq_hz = 50, .clk_cfg = LEDC_AUTO_CLK,
+    };
+    ESP_ERROR_CHECK(ledc_timer_config(&servo_timer));
+    ledc_channel_config_t servo_channel = {
+        .gpio_num = PIN_DOOR_SERVO, .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel = LEDC_CHANNEL_1, .intr_type = LEDC_INTR_DISABLE,
+        .timer_sel = LEDC_TIMER_1, .duty = 0, .hpoint = 0,
+    };
+    ESP_ERROR_CHECK(ledc_channel_config(&servo_channel));
 
     // Đặt mức logic ban đầu: tắt toàn bộ thiết bị (mức 0V)
     set_pin_state(PIN_BUZZER, 0); // GPIO 48
@@ -242,21 +301,22 @@ static bool read_dht_sensor(float *temp, float *hum)
 
 static void read_sensors(void)
 {
-    // PIR sensor: mức HIGH khi phát hiện chuyển động
-    g_pir_detected = (gpio_get_level(PIN_PIR) == 1);
+    // MQ-2 sensor: ngõ ra D0 mức HIGH khi phát hiện khí gas
+    g_gas_detected = (gpio_get_level(PIN_GAS) == 1);
 
-    // MQ-2 sensor: ngõ ra DO thường mức LOW khi nồng độ gas/khói vượt ngưỡng
-    g_gas_detected = (gpio_get_level(PIN_GAS) == 0);
+    // Mặc định LOW là tối, HIGH là sáng (đổi mức nếu module của bạn đảo logic).
+    g_light_detected = (gpio_get_level(PIN_LIGHT) == 1);
 
-    // Cảm biến mưa / cửa từ: mức LOW khi chạm nước / cửa đóng
-    g_rain_detected = (gpio_get_level(PIN_RAIN) == 0);
-    g_sensor_3 = g_rain_detected;
-
-    // Đọc cảm biến nhiệt độ & độ ẩm
-    float t = g_temperature, h = g_humidity;
-    if (read_dht_sensor(&t, &h)) {
-        g_temperature = t;
-        g_humidity = h;
+    // Đọc cảm biến nhiệt độ & độ ẩm (giãn chu kỳ 2 giây để tránh nghẽn CPU)
+    static int64_t s_last_dht_read_us = 0;
+    int64_t now_us = esp_timer_get_time();
+    if (s_last_dht_read_us == 0 || (now_us - s_last_dht_read_us) >= 2000000LL) {
+        s_last_dht_read_us = now_us;
+        float t = g_temperature, h = g_humidity;
+        if (read_dht_sensor(&t, &h)) {
+            g_temperature = t;
+            g_humidity = h;
+        }
     }
 }
 
@@ -288,11 +348,17 @@ static uint8_t rc522_read_reg(uint8_t reg)
     return rx_buf[1];
 }
 
+static uint8_t s_rc522_last_err = 0;
+static bool s_rc522_last_timeout = false;
+
 static bool rc522_transceive(const uint8_t *send_data, int send_len, uint8_t *recv_data, int *recv_len)
 {
     if (rfid_spi_handle == NULL || send_data == NULL || recv_data == NULL || recv_len == NULL) {
         return false;
     }
+
+    s_rc522_last_err = 0;
+    s_rc522_last_timeout = false;
 
     rc522_write_reg(0x01, 0x00); // CommandReg = Idle
     rc522_write_reg(0x04, 0x7F); // Xóa cờ ngắt ComIrqReg
@@ -307,24 +373,36 @@ static bool rc522_transceive(const uint8_t *send_data, int send_len, uint8_t *re
     uint8_t bit_framing = rc522_read_reg(0x0D);
     rc522_write_reg(0x0D, bit_framing | 0x80); // StartSend
 
-    int wait_loops = 250;
+    // Chờ nhanh 1ms cho thẻ phản hồi, sau đó nhường CPU (vTaskDelay) thay vì busy-wait 25ms
+    int wait_loops = 34; // ~1ms nhanh (10 * 100us) + ~24ms nhường CPU (24 * 1ms)
     while (wait_loops > 0) {
         uint8_t irq_val = rc522_read_reg(0x04);
         if (irq_val & 0x30) { // RxIRq hoặc IdleIRq
             break;
         }
-        esp_rom_delay_us(100);
+        if (irq_val & 0x01) { // TimerIRq: MFRC522 internal timeout
+            s_rc522_last_timeout = true;
+            rc522_write_reg(0x0D, bit_framing & (~0x80));
+            return false;
+        }
+        if (wait_loops > 24) {
+            esp_rom_delay_us(100);
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(1));
+        }
         wait_loops--;
     }
 
     rc522_write_reg(0x0D, bit_framing & (~0x80));
 
     if (wait_loops == 0) {
+        s_rc522_last_timeout = true;
         return false;
     }
 
     uint8_t error_reg = rc522_read_reg(0x06);
     if (error_reg & 0x1B) {
+        s_rc522_last_err = error_reg;
         return false;
     }
 
@@ -341,12 +419,21 @@ static bool rc522_transceive(const uint8_t *send_data, int send_len, uint8_t *re
 
 static bool rc522_read_uid(uint8_t *uid_out)
 {
+    static int64_t s_last_diag_us = 0;
     uint8_t cmd_reqa = 0x26; // PICC_CMD_REQA
     uint8_t atqa[2] = {0};
     int rx_len = 2;
 
     rc522_write_reg(0x0D, 0x07); // BitFramingReg: truyền 7 bit cho lệnh REQA
     if (!rc522_transceive(&cmd_reqa, 1, atqa, &rx_len) || rx_len != 2) {
+        if (!s_rc522_last_timeout || s_rc522_last_err != 0) {
+            int64_t now = esp_timer_get_time();
+            if (now - s_last_diag_us >= 2000000) {
+                s_last_diag_us = now;
+                ESP_LOGW(TAG, "RC522 REQA failed (timeout=%d, err=0x%02x, rx_len=%d)",
+                         s_rc522_last_timeout, s_rc522_last_err, rx_len);
+            }
+        }
         return false;
     }
 
@@ -356,11 +443,14 @@ static bool rc522_read_uid(uint8_t *uid_out)
 
     rc522_write_reg(0x0D, 0x00); // BitFramingReg: truyền đủ 8 bit
     if (!rc522_transceive(cmd_anticoll, 2, raw_uid, &rx_len) || rx_len != 5) {
+        ESP_LOGW(TAG, "RC522 REQA OK (ATQA=%02x %02x) but ANTICOLL failed (timeout=%d, err=0x%02x, rx_len=%d)",
+                 atqa[0], atqa[1], s_rc522_last_timeout, s_rc522_last_err, rx_len);
         return false;
     }
 
     // Kiểm tra checksum XOR của 4 byte UID
     if ((raw_uid[0] ^ raw_uid[1] ^ raw_uid[2] ^ raw_uid[3]) != raw_uid[4]) {
+        ESP_LOGW(TAG, "RC522 UID checksum mismatch (ATQA=%02x %02x)", atqa[0], atqa[1]);
         return false;
     }
 
@@ -390,6 +480,7 @@ static void init_rfid(void)
     ESP_ERROR_CHECK(spi_bus_add_device(SPI2_HOST, &devcfg, &rfid_spi_handle));
 
     // Reset module RC522 qua chân RST = GPIO 38
+    gpio_reset_pin(PIN_RFID_RST);
     gpio_set_direction(PIN_RFID_RST, GPIO_MODE_OUTPUT);
     gpio_set_level(PIN_RFID_RST, 0);
     vTaskDelay(pdMS_TO_TICKS(10));
@@ -405,16 +496,21 @@ static void init_rfid(void)
     rc522_write_reg(0x2C, 0x00); // TReloadRegH
     rc522_write_reg(0x15, 0x40); // TxASKReg
     rc522_write_reg(0x11, 0x3D); // ModeReg
+    rc522_write_reg(0x26, 0x70); // RFCfgReg: max RxGain (48 dB) for clone/weak antennas
 
     // Bật ăng-ten
     uint8_t tx_ctrl = rc522_read_reg(0x14);
     rc522_write_reg(0x14, tx_ctrl | 0x03);
 
+    uint8_t tx_after = rc522_read_reg(0x14);
+    uint8_t rx_cfg = rc522_read_reg(0x26);
     uint8_t ver = rc522_read_reg(0x37);
-    if (ver == 0x91 || ver == 0x92) {
-        ESP_LOGI(TAG, "RC522 detected, Version: 0x%02x", ver);
+    if (ver == 0x91 || ver == 0x92 || ver == 0xb2) {
+        ESP_LOGI(TAG, "RC522 detected, Version: 0x%02x%s (TxCtrl=0x%02x, RFCfg=0x%02x)",
+                 ver, (ver == 0xb2) ? " [clone]" : "", tx_after, rx_cfg);
     } else {
-        ESP_LOGW(TAG, "RC522 not detected, Version: 0x%02x", ver);
+        ESP_LOGW(TAG, "RC522 not detected, Version: 0x%02x (TxCtrl=0x%02x, RFCfg=0x%02x)",
+                 ver, tx_after, rx_cfg);
     }
     ESP_LOGI(TAG, "RFID SPI ready (RST=%d, CS=%d)", PIN_RFID_RST, PIN_RFID_CS);
 }
@@ -449,7 +545,7 @@ static void init_camera(void)
         .ledc_channel = LEDC_CHANNEL_0,
         .pixel_format = PIXFORMAT_JPEG,
         .frame_size = FRAMESIZE_QVGA,
-        .jpeg_quality = 12,
+        .jpeg_quality = 15,
         .fb_count = has_psram ? 2 : 1,
         .fb_location = has_psram ? CAMERA_FB_IN_PSRAM : CAMERA_FB_IN_DRAM,
         .grab_mode = has_psram ? CAMERA_GRAB_LATEST : CAMERA_GRAB_WHEN_EMPTY,
@@ -510,8 +606,8 @@ static void init_wifi(void)
 
     wifi_config_t wifi_config = {
         .sta = {
-            .ssid = "AIThings",
-            .password = "12345678",
+            .ssid = "Pham Minh Giang",
+            .password = "phamminhgiang",
             .threshold.authmode = WIFI_AUTH_WPA2_PSK,
         },
     };
@@ -576,18 +672,17 @@ static void control_task(void *pvParameters)
             ESP_LOGI(TAG, "Door locked automatically after timeout");
         }
 
-        // 2. Cảnh báo rò rỉ khí gas: kích hoạt quạt và còi hú
-        if (g_gas_detected) {
-            g_fan_on = true;
-            g_buzzer_on = true;
-        } else if (!g_buzzer_manual_override) {
-            g_buzzer_on = false;
+        if (g_servo_stop_at > 0 && esp_timer_get_time() >= g_servo_stop_at) {
+            g_servo_stop_at = 0;
+            servo_set_duty(614); // khoảng 1.5 ms: neutral/stop, cần hiệu chỉnh nếu còn trôi
         }
 
-        // 3. Tự động bật quạt nếu nhiệt độ vượt ngưỡng 40.0°C
-        if (g_temperature > 40.0f) {
-            g_fan_on = true;
-        }
+        // 2 & 3. Tự động + Thủ công cho Quạt và Còi
+        // - Quạt: bật khi có lệnh thủ công HOẶC khí gas mức HIGH HOẶC nhiệt độ > 40.0°C
+        // - Còi: bật khi có lệnh thủ công HOẶC khí gas mức HIGH
+        bool auto_fan = g_gas_detected || (g_temperature > 40.0f);
+        g_fan_on = g_fan_manual || auto_fan;
+        g_buzzer_on = g_buzzer_manual_override || g_gas_detected;
 
         apply_relay_outputs();
         vTaskDelay(pdMS_TO_TICKS(500));
@@ -648,21 +743,6 @@ static bool is_rfid_uid_authorized(const uint8_t *uid)
         ESP_LOGI(TAG, "RFID access: %s (HTTP %d)", authorized ? "AUTHORIZED" : "DENIED", status);
     }
 
-    // Kiểm tra offline trong bộ nhớ NVS nếu server không khả dụng
-    if (!authorized) {
-        nvs_handle_t nvs;
-        if (nvs_open("rfid_cards", NVS_READONLY, &nvs) == ESP_OK) {
-            char key[16];
-            snprintf(key, sizeof(key), "%02X%02X%02X%02X", uid[0], uid[1], uid[2], uid[3]);
-            uint8_t auth_val = 0;
-            if (nvs_get_u8(nvs, key, &auth_val) == ESP_OK && auth_val == 1) {
-                authorized = true;
-                ESP_LOGI(TAG, "RFID access granted offline via NVS cache");
-            }
-            nvs_close(nvs);
-        }
-    }
-
     return authorized;
 }
 
@@ -692,58 +772,80 @@ static void register_rfid_uid_to_server(const uint8_t *uid)
     }
 }
 
-static void save_rfid_uid_to_nvs(const uint8_t *uid)
+static void rfid_probe_timer_cb(void *arg)
 {
-    nvs_handle_t nvs;
-    if (nvs_open("rfid_cards", NVS_READWRITE, &nvs) == ESP_OK) {
-        char key[16];
-        snprintf(key, sizeof(key), "%02X%02X%02X%02X", uid[0], uid[1], uid[2], uid[3]);
-        nvs_set_u8(nvs, key, 1);
-        nvs_commit(nvs);
-        nvs_close(nvs);
-        ESP_LOGI(TAG, "Saved UID %02X %02X %02X %02X to local NVS", uid[0], uid[1], uid[2], uid[3]);
+    if (s_rfid_probe_task_handle != NULL) {
+        xTaskNotifyGive(s_rfid_probe_task_handle);
     }
-    register_rfid_uid_to_server(uid);
 }
 
-// =========================================================================
-// TASK 2: rfid_task (FUN_42012970) - Quét thẻ từ RC522 & xác thực
-// =========================================================================
-static void rfid_task(void *pvParameters)
+// Task phát hiện sự kiện quét thẻ từ phần cứng (edge-triggered) và đẩy vào hàng đợi
+static void rfid_probe_task(void *pvParameters)
 {
     uint8_t last_uid[4] = {0};
     uint8_t current_uid[4] = {0};
     int empty_scans = 0;
 
     while (true) {
-        bool card_present = rc522_read_uid(current_uid);
+        // Ngủ cho đến khi nhận tín hiệu đánh thức từ Hardware Timer (hoặc IRQ)
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 
-        if (!card_present || (memcmp(current_uid, last_uid, 4) == 0 && !g_rfid_enroll_mode)) {
+        if (rc522_read_uid(current_uid)) {
+            empty_scans = 0;
+            // Chỉ phát sự kiện khi có thẻ mới đặt vào (cạnh lên)
+            if (memcmp(current_uid, last_uid, 4) != 0) {
+                memcpy(last_uid, current_uid, 4);
+                if (s_rfid_event_queue != NULL) {
+                    xQueueSend(s_rfid_event_queue, current_uid, 0);
+                }
+            }
+        } else {
             empty_scans++;
-            if (empty_scans > 3) {
+            if (empty_scans >= 2) {
                 memset(last_uid, 0, 4);
                 empty_scans = 0;
             }
-        } else {
-            memcpy(last_uid, current_uid, 4);
-            ESP_LOGI(TAG, "RFID UID detected: %02X %02X %02X %02X",
-                     current_uid[0], current_uid[1], current_uid[2], current_uid[3]);
+        }
+    }
+}
 
-            if (g_rfid_enroll_mode) {
-                save_rfid_uid_to_nvs(current_uid);
-                g_rfid_enroll_mode = false;
-                empty_scans = 0;
+// =========================================================================
+// TASK 2: rfid_task - Xử lý sự kiện quét thẻ (chỉ chạy khi có sự kiện từ Queue)
+// =========================================================================
+static void rfid_task(void *pvParameters)
+{
+    uint8_t current_uid[4] = {0};
+
+    while (true) {
+        // Chặn hoàn toàn (0% CPU) cho đến khi có sự kiện thẻ từ Queue
+        if (xQueueReceive(s_rfid_event_queue, current_uid, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+
+        ESP_LOGI(TAG, "RFID event UID: %02X %02X %02X %02X (mode=%s)",
+                 current_uid[0], current_uid[1], current_uid[2], current_uid[3],
+                 g_rfid_enroll_mode ? "REGISTER" : "DEFAULT");
+
+        if (g_rfid_enroll_mode) {
+            // Chế độ đăng ký: chỉ gửi duy nhất 1 bản tin HEX, khóa nhận diện cho tới khi Web phản hồi
+            if (!g_rfid_scan_sent) {
+                g_rfid_scan_sent = true;
+                register_rfid_uid_to_server(current_uid);
+                ESP_LOGI(TAG, "RFID UID sent once for registration check");
             } else {
-                if (is_rfid_uid_authorized(current_uid)) {
-                    g_door_unlocked = true;
-                    g_door_unlock_until = esp_timer_get_time() + 20000000ULL; // Mở 20 giây khi quẹt thẻ
-                    apply_relay_outputs();
-                    ESP_LOGI(TAG, "Door unlocked for 20s via RFID");
-                }
-                empty_scans = 0;
+                ESP_LOGI(TAG, "RFID register locked - waiting user action on Web");
+            }
+        } else {
+            // Chế độ mặc định: gửi HEX lên server đối chiếu JSON
+            if (is_rfid_uid_authorized(current_uid)) {
+                g_door_unlocked = true;
+                g_door_unlock_until = esp_timer_get_time() + 20000000; // Mở 20 giây
+                apply_relay_outputs();
+                ESP_LOGI(TAG, "Door unlocked for 20s via RFID");
+            } else {
+                ESP_LOGI(TAG, "RFID denied - door remains locked");
             }
         }
-        vTaskDelay(pdMS_TO_TICKS(300));
     }
 }
 
@@ -807,12 +909,12 @@ static esp_err_t http_event_handler(esp_http_client_event_t *evt)
 {
     if (evt->event_id == HTTP_EVENT_ON_DATA) {
         if (!esp_http_client_is_chunked_response(evt->client) && evt->user_data) {
-            char *buf = (char *)evt->user_data;
+            http_resp_buf_t *resp = (http_resp_buf_t *)evt->user_data;
             int copy_len = evt->data_len;
-            if (resp_len + copy_len < 259) {
-                memcpy(buf + resp_len, evt->data, copy_len);
-                resp_len += copy_len;
-                buf[resp_len] = '\0';
+            if (resp->buf != NULL && resp->len + copy_len < resp->max_len) {
+                memcpy(resp->buf + resp->len, evt->data, copy_len);
+                resp->len += copy_len;
+                resp->buf[resp->len] = '\0';
             }
         }
     }
@@ -825,38 +927,50 @@ static void server_sync_task(void *pvParameters)
     char url[192];
     char resp_buf[260];
     char status_resp[260];
+    http_resp_buf_t status_ctx = { .buf = status_resp, .len = 0, .max_len = sizeof(status_resp) };
+    http_resp_buf_t cmd_ctx = { .buf = resp_buf, .len = 0, .max_len = sizeof(resp_buf) };
+    esp_http_client_handle_t client = NULL;
 
     while (true) {
         xEventGroupWaitBits(s_wifi_event_group, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE, portMAX_DELAY);
 
-        // 1. Gửi POST JSON trạng thái cảm biến lên <g_server_url>/api/device/status
-        int json_len = snprintf(post_data, sizeof(post_data),
-            "{\"device_id\":\"%s\",\"pir\":%s,\"gas\":%s,\"door_sensor\":%s,\"door\":%s,\"fan\":%s,\"lamp\":%s,\"temp\":%.1f,\"hum\":%.1f,\"uptime\":%lld}",
-            "esp32s3cam",
-            g_pir_detected ? "true" : "false",
-            g_gas_detected ? "true" : "false",
-            g_sensor_3     ? "true" : "false",
-            g_door_unlocked ? "true" : "false",
-            g_fan_on       ? "true" : "false",
-            g_lamp_on      ? "true" : "false",
-            g_temperature, g_humidity, (long long)(esp_timer_get_time() / 1000));
+        if (client == NULL) {
+            snprintf(url, sizeof(url), "%s/api/device/status", g_server_url);
+            esp_http_client_config_t cfg = {
+                .url = url,
+                .method = HTTP_METHOD_POST,
+                .timeout_ms = 8000,
+                .event_handler = http_event_handler,
+                .user_data = &status_ctx,
+                .crt_bundle_attach = esp_crt_bundle_attach,
+                .keep_alive_enable = true,
+            };
+            client = esp_http_client_init(&cfg);
+        }
 
-        snprintf(url, sizeof(url), "%s/api/device/status", g_server_url);
-        memset(status_resp, 0, sizeof(status_resp));
-        resp_len = 0;
-
-        esp_http_client_config_t post_cfg = {
-            .url = url,
-            .method = HTTP_METHOD_POST,
-            .timeout_ms = 4000,
-            .event_handler = http_event_handler,
-            .user_data = status_resp,
-            .crt_bundle_attach = esp_crt_bundle_attach,
-        };
-        esp_http_client_handle_t client = esp_http_client_init(&post_cfg);
         if (client != NULL) {
+            // 1. Gửi POST JSON trạng thái cảm biến lên <g_server_url>/api/device/status
+            int json_len = snprintf(post_data, sizeof(post_data),
+                "{\"device_id\":\"%s\",\"pir\":%s,\"gas\":%s,\"light\":%s,\"door\":%s,\"fan\":%s,\"lamp\":%s,\"temp\":%.1f,\"hum\":%.1f,\"uptime\":%lld}",
+                "esp32s3cam",
+                g_pir_detected ? "true" : "false",
+                g_gas_detected ? "true" : "false",
+                g_light_detected ? "true" : "false",
+                g_door_unlocked ? "true" : "false",
+                g_fan_on       ? "true" : "false",
+                g_lamp_on      ? "true" : "false",
+                g_temperature, g_humidity, (long long)(esp_timer_get_time() / 1000));
+
+            snprintf(url, sizeof(url), "%s/api/device/status", g_server_url);
+            memset(status_resp, 0, sizeof(status_resp));
+            status_ctx.len = 0;
+
+            esp_http_client_set_url(client, url);
+            esp_http_client_set_method(client, HTTP_METHOD_POST);
+            esp_http_client_set_user_data(client, &status_ctx);
             esp_http_client_set_header(client, "Content-Type", "application/json");
             esp_http_client_set_post_field(client, post_data, json_len);
+
             esp_err_t err = esp_http_client_perform(client);
             int status = esp_http_client_get_status_code(client);
             if (err == ESP_OK) {
@@ -867,25 +981,23 @@ static void server_sync_task(void *pvParameters)
                 }
             } else {
                 ESP_LOGW(TAG, "Server status failed: %s", esp_err_to_name(err));
+                esp_http_client_cleanup(client);
+                client = NULL;
+                vTaskDelay(pdMS_TO_TICKS(1000));
+                continue;
             }
-            esp_http_client_cleanup(client);
-        }
 
-        // 2. Gửi GET lấy lệnh điều khiển từ <g_server_url>/api/device/command?device_id=esp32s3cam
-        snprintf(url, sizeof(url), "%s/api/device/command?device_id=%s", g_server_url, "esp32s3cam");
-        memset(resp_buf, 0, sizeof(resp_buf));
-        resp_len = 0;
+            // 2. Gửi GET lấy lệnh điều khiển (dùng lại kết nối TLS Keep-Alive)
+            snprintf(url, sizeof(url), "%s/api/device/command?device_id=%s", g_server_url, "esp32s3cam");
+            memset(resp_buf, 0, sizeof(resp_buf));
+            cmd_ctx.len = 0;
 
-        esp_http_client_config_t get_cfg = {
-            .url = url,
-            .timeout_ms = 4000,
-            .event_handler = http_event_handler,
-            .user_data = resp_buf,
-            .crt_bundle_attach = esp_crt_bundle_attach,
-        };
-        client = esp_http_client_init(&get_cfg);
-        if (client != NULL) {
-            if (esp_http_client_perform(client) == ESP_OK && (resp_len > 0 || strlen(resp_buf) > 0)) {
+            esp_http_client_set_url(client, url);
+            esp_http_client_set_method(client, HTTP_METHOD_GET);
+            esp_http_client_set_user_data(client, &cmd_ctx);
+            esp_http_client_set_post_field(client, NULL, 0);
+
+            if (esp_http_client_perform(client) == ESP_OK && (cmd_ctx.len > 0 || strlen(resp_buf) > 0)) {
                 int val = 0;
                 char *p;
                 if ((p = strstr(resp_buf, "\"lamp\":")) && sscanf(p, "\"lamp\":%d", &val) == 1) {
@@ -908,31 +1020,88 @@ static void server_sync_task(void *pvParameters)
                         ESP_LOGI(TAG, "Door command: LOCKED (Relay 2 - GPIO 21 / LE2)");
                     }
                 }
+                if ((p = strstr(resp_buf, "\"servo\":")) && sscanf(p, "\"servo\":%d", &val) == 1 && val == 1) {
+                    servo_set_duty(696); // khoảng 1.7 ms: hướng ngược chiều kim đồng hồ
+                    g_servo_stop_at = esp_timer_get_time() + 260000LL;
+                }
                 if ((p = strstr(resp_buf, "\"fan\":")) && sscanf(p, "\"fan\":%d", &val) == 1) {
-                    bool new_fan = (val != 0);
-                    if (new_fan != g_fan_on) {
-                        g_fan_on = new_fan;
-                        ESP_LOGI(TAG, "Fan command: %s (Relay 3 - GPIO 20 / LE3)", g_fan_on ? "ON" : "OFF");
+                    bool new_fan_manual = (val != 0);
+                    if (new_fan_manual != g_fan_manual) {
+                        g_fan_manual = new_fan_manual;
+                        ESP_LOGI(TAG, "Fan manual command: %s (Relay 3 - GPIO 20 / LE3)", g_fan_manual ? "ON" : "OFF");
                     }
                 }
                 if ((p = strstr(resp_buf, "\"buzzer\":")) && sscanf(p, "\"buzzer\":%d", &val) == 1) {
-                    bool new_buzzer = (val != 0);
-                    if (new_buzzer != g_buzzer_on) {
-                        g_buzzer_on = new_buzzer;
-                        g_buzzer_manual_override = true;
-                        ESP_LOGI(TAG, "Buzzer command: %s (GPIO 48 / Onboard LED)", g_buzzer_on ? "ON" : "OFF");
+                    bool new_buzzer_manual = (val != 0);
+                    if (new_buzzer_manual != g_buzzer_manual_override) {
+                        g_buzzer_manual_override = new_buzzer_manual;
+                        ESP_LOGI(TAG, "Buzzer manual command: %s (GPIO 48 / Onboard LED)", g_buzzer_manual_override ? "ON" : "OFF");
                     }
                 }
-                if ((p = strstr(resp_buf, "\"rfid_enroll\":")) && sscanf(p, "\"rfid_enroll\":%d", &val) == 1) {
-                    g_rfid_enroll_mode = (val != 0);
-                    ESP_LOGI(TAG, "RFID enrollment mode: %s", g_rfid_enroll_mode ? "ON" : "OFF");
+                g_fan_on = g_fan_manual || g_gas_detected || (g_temperature > 40.0f);
+                g_buzzer_on = g_buzzer_manual_override || g_gas_detected;
+                if ((p = strstr(resp_buf, "\"rfid_scan\":")) && sscanf(p, "\"rfid_scan\":%d", &val) == 1) {
+                    if (val == 0) {
+                        if (g_rfid_enroll_mode) {
+                            g_rfid_enroll_mode = false;
+                            g_rfid_scan_sent = false;
+                            g_rfid_scan_seq = 0;
+                            ESP_LOGI(TAG, "RFID mode: DEFAULT");
+                        }
+                    } else if (val != g_rfid_scan_seq) {
+                        g_rfid_scan_seq = val;
+                        g_rfid_enroll_mode = true;
+                        g_rfid_scan_sent = false;
+                        ESP_LOGI(TAG, "RFID mode: REGISTER (seq=%d)", g_rfid_scan_seq);
+                    }
                 }
                 apply_relay_outputs();
+            } else {
+                esp_http_client_cleanup(client);
+                client = NULL;
             }
-            esp_http_client_cleanup(client);
         }
 
         vTaskDelay(pdMS_TO_TICKS(2000));
+    }
+}
+
+static void servo_command_task(void *pvParameters)
+{
+    char url[192];
+    char response[64];
+    http_resp_buf_t resp = { .buf = response, .len = 0, .max_len = sizeof(response) };
+    esp_http_client_config_t cfg = {
+        .url = g_server_url, .method = HTTP_METHOD_GET, .timeout_ms = 3000,
+        .event_handler = http_event_handler, .user_data = &resp,
+        .crt_bundle_attach = esp_crt_bundle_attach, .keep_alive_enable = true,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (client == NULL) vTaskDelete(NULL);
+
+    while (true) {
+        xEventGroupWaitBits(s_wifi_event_group, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE, portMAX_DELAY);
+        snprintf(url, sizeof(url), "%s/api/device/servo-command?device_id=esp32s3cam", g_server_url);
+        memset(response, 0, sizeof(response));
+        resp.len = 0;
+        esp_http_client_set_url(client, url);
+        esp_http_client_set_user_data(client, &resp);
+        if (esp_http_client_perform(client) == ESP_OK) {
+            char *p = strstr(response, "\"servo\":");
+            int command = -1;
+            if (p && sscanf(p, "\"servo\":%d", &command) == 1) {
+                if (command == 1) {
+                    servo_set_duty(696); // khoảng 1.7 ms: hướng ngược chiều kim đồng hồ
+                    g_servo_stop_at = esp_timer_get_time() + 260000LL;
+                    ESP_LOGI(TAG, "Window servo opened manually");
+                } else if (command == 0) {
+                    servo_set_duty(532); // quay ngược về vị trí ban đầu
+                    g_servo_stop_at = esp_timer_get_time() + 260000LL;
+                    ESP_LOGI(TAG, "Window servo closed manually");
+                }
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(250));
     }
 }
 
@@ -961,7 +1130,7 @@ static void camera_stream_task(void *pvParameters)
             esp_http_client_config_t cfg = {
                 .url = url,
                 .method = HTTP_METHOD_POST,
-                .timeout_ms = 4000,
+                .timeout_ms = 8000,
                 .crt_bundle_attach = esp_crt_bundle_attach,
                 .keep_alive_enable = true,
             };
@@ -989,6 +1158,9 @@ static void camera_stream_task(void *pvParameters)
             esp_http_client_cleanup(client);
             client = NULL;
             first_ok = true;
+            esp_camera_fb_return(fb);
+            vTaskDelay(pdMS_TO_TICKS(300));
+            continue;
         } else if (first_ok) {
             ESP_LOGI(TAG, "Camera upload OK (%u bytes)", (unsigned)fb->len);
             first_ok = false;
@@ -996,9 +1168,36 @@ static void camera_stream_task(void *pvParameters)
 
         esp_camera_fb_return(fb);
 
-        // Khoảng nghỉ giữa các frame (~10 FPS)
-        vTaskDelay(pdMS_TO_TICKS(100));
+        // Nhường CPU ngắn giữa các frame để tối ưu độ trễ stream
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
+}
+
+static void init_time_sync(void)
+{
+    setenv("TZ", "ICT-7", 1);
+    tzset();
+
+    esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
+    esp_sntp_setservername(0, "pool.ntp.org");
+    esp_sntp_setservername(1, "time.google.com");
+    esp_sntp_init();
+
+    ESP_LOGI(TAG, "Syncing system time via SNTP...");
+    time_t now = 0;
+    struct tm timeinfo = {0};
+    for (int retry = 0; retry < 20; retry++) {
+        time(&now);
+        localtime_r(&now, &timeinfo);
+        if (timeinfo.tm_year >= (2024 - 1900)) {
+            char strftime_buf[64];
+            strftime(strftime_buf, sizeof(strftime_buf), "%Y-%m-%d %H:%M:%S", &timeinfo);
+            ESP_LOGI(TAG, "Time synced (UTC+7): %s", strftime_buf);
+            return;
+        }
+        vTaskDelay(pdMS_TO_TICKS(500));
+    }
+    ESP_LOGW(TAG, "SNTP time sync timeout, continuing...");
 }
 
 // =========================================================================
@@ -1018,21 +1217,38 @@ void app_main(void)
 
     // 2. Khởi tạo phần cứng và ngoại vi
     init_pins();          // Cấu hình chân GPIO Output & Input
+    xTaskCreatePinnedToCore(servo_boot_task, "servo_boot", 2048, NULL, 5, NULL, 1);
     init_rfid();          // Khởi tạo SPI và cấu hình module MFRC522
     init_camera();        // Khởi tạo camera OV2640
     init_wifi();          // Khởi tạo kết nối Wi-Fi Station
     load_server_config(); // Tải URL Server từ NVS
 
-    // Chờ kết nối Wi-Fi tối đa 15 giây
+    // Chờ kết nối Wi-Fi tối đa 15 giây, sau đó đồng bộ giờ quốc tế 1 lần
     ESP_LOGI(TAG, "Waiting for Wi-Fi connection...");
-    xEventGroupWaitBits(s_wifi_event_group, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE, pdMS_TO_TICKS(15000));
+    EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE, pdMS_TO_TICKS(15000));
+    if (bits & WIFI_CONNECTED_BIT) {
+        init_time_sync();
+    }
 
-    // 3. Khởi tạo 5 FreeRTOS Task chạy song song
-    xTaskCreatePinnedToCore(control_task,         "control",         4096, NULL, 5, NULL, tskNO_AFFINITY);
-    xTaskCreatePinnedToCore(rfid_task,            "rfid",            4096, NULL, 4, NULL, tskNO_AFFINITY);
-    xTaskCreatePinnedToCore(relay_discovery_task, "relay_discovery", 4096, NULL, 3, NULL, tskNO_AFFINITY);
-    xTaskCreatePinnedToCore(server_sync_task,     "server_sync",     6144, NULL, 3, NULL, tskNO_AFFINITY);
-    xTaskCreatePinnedToCore(camera_stream_task,   "camera_stream",   8192, NULL, 4, NULL, 1);
+    // 3. Khởi tạo hàng đợi sự kiện RFID & các FreeRTOS Task chạy song song
+    s_rfid_event_queue = xQueueCreate(4, 4);
+
+    xTaskCreatePinnedToCore(control_task,         "control",         4096,  NULL, 5, NULL, 1);
+    xTaskCreatePinnedToCore(rfid_task,            "rfid",            8192,  NULL, 4, NULL, 0);
+    xTaskCreatePinnedToCore(rfid_probe_task,      "rfid_probe",      2048,  NULL, 4, &s_rfid_probe_task_handle, 1);
+    xTaskCreatePinnedToCore(relay_discovery_task, "relay_discovery", 4096,  NULL, 3, NULL, 0);
+    xTaskCreatePinnedToCore(server_sync_task,     "server_sync",     8192,  NULL, 3, NULL, 0);
+    // HTTPS/TLS needs a larger stack than the lightweight GPIO/control tasks.
+    xTaskCreatePinnedToCore(servo_command_task,   "servo_command",  10240, NULL, 4, NULL, 0);
+    xTaskCreatePinnedToCore(camera_stream_task,   "camera_stream",   12288, NULL, 5, NULL, 1);
+
+    // Khởi tạo Hardware Timer kích hoạt kiểm tra sự kiện thẻ RFID (200ms/lần)
+    const esp_timer_create_args_t rfid_timer_args = {
+        .callback = &rfid_probe_timer_cb,
+        .name = "rfid_probe_timer"
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&rfid_timer_args, &s_rfid_probe_timer));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(s_rfid_probe_timer, 200000)); // 200ms
 
     ESP_LOGI(TAG, "ESP32-S3 CAM control system initialized successfully!");
 }

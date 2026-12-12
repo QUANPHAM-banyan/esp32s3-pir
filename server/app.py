@@ -1,6 +1,7 @@
 import os
 import time
 import json
+import threading
 from datetime import datetime
 from flask import Flask, request, jsonify, Response, render_template_string, send_from_directory
 app = Flask(__name__)
@@ -29,7 +30,7 @@ device_state = {
     "device_id": "esp32s3cam",
     "pir": False,
     "gas": False,
-    "door_sensor": False,
+    "light": False,
     "door_unlocked": False,
     "fan": False,
     "lamp": False,
@@ -43,16 +44,35 @@ device_state = {
 device_commands = {
     "fan": 0,
     "lamp": 0,
-    "door": 0,
+    # None means there is no door command waiting for the ESP32. Door values
+    # 0 and 1 are one-shot commands (lock now / unlock for the configured time).
+    "door": None,
+    "servo": None,
     "buzzer": 0,
-    "rfid_enroll": 0,
     "rfid_scan": 0
 }
+rfid_scan_seq = 0
 rfid_pending_name = None
 rfid_scan_result = None
 
 latest_jpeg_frame = None
 latest_frame_time = 0
+latest_frame_seq = 0
+frame_condition = threading.Condition()
+
+raw_jpeg_frame = None
+raw_frame_seq = 0
+raw_condition = threading.Condition()
+
+ai_state = {
+    "available": False,
+    "enabled": True,
+    "person_count": 0,
+    "last_log_time": 0.0,
+    "device": "cpu"
+}
+yolo_model = None
+
 rfid_whitelist = load_rfid_cards()
 event_logs = []
 
@@ -64,6 +84,102 @@ def add_log(msg):
 
 add_log("SYSTEM INITIALIZED")
 
+def init_yolo_worker():
+    global yolo_model
+    try:
+        import cv2
+        import numpy as np
+        import torch
+        from ultralytics import YOLO
+
+        model_name = os.environ.get("YOLO_MODEL", "yolov8n.pt")
+        if torch.cuda.is_available():
+            ai_state["device"] = "cuda:0"
+        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            ai_state["device"] = "mps"
+        else:
+            ai_state["device"] = "cpu"
+
+        yolo_model = YOLO(model_name)
+        ai_state["available"] = True
+        add_log(f"YOLO READY ({model_name} on {ai_state['device']})")
+    except Exception as e:
+        ai_state["available"] = False
+        add_log(f"YOLO DISABLED: {e}")
+        return
+
+    def yolo_worker_loop():
+        global latest_jpeg_frame, latest_frame_time, latest_frame_seq
+        processed_seq = 0
+        while True:
+            with raw_condition:
+                raw_condition.wait_for(lambda: raw_frame_seq != processed_seq, timeout=2.0)
+                if raw_frame_seq == processed_seq or raw_jpeg_frame is None:
+                    continue
+                raw_data = raw_jpeg_frame
+                processed_seq = raw_frame_seq
+
+            if not ai_state["enabled"]:
+                with frame_condition:
+                    latest_jpeg_frame = raw_data
+                    latest_frame_time = time.time()
+                    latest_frame_seq += 1
+                    frame_condition.notify_all()
+                ai_state["person_count"] = 0
+                continue
+
+            try:
+                arr = np.frombuffer(raw_data, dtype=np.uint8)
+                img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                if img is None:
+                    continue
+
+                results = yolo_model.predict(
+                    img,
+                    classes=[0],
+                    conf=0.45,
+                    imgsz=320,
+                    device=ai_state["device"],
+                    verbose=False
+                )
+
+                person_count = 0
+                if results and len(results) > 0 and results[0].boxes is not None:
+                    boxes = results[0].boxes
+                    person_count = len(boxes)
+                    for box in boxes:
+                        x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                        conf = float(box.conf[0])
+                        cv2.rectangle(img, (x1, y1), (x2, y2), (0, 255, 0), 2)
+                        label = f"Person {conf:.2f}"
+                        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+                        ty = max(y1, th + 6)
+                        cv2.rectangle(img, (x1, ty - th - 6), (x1 + tw + 4, ty), (0, 255, 0), -1)
+                        cv2.putText(img, label, (x1 + 2, ty - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 1, cv2.LINE_AA)
+
+                ai_state["person_count"] = person_count
+                now = time.time()
+                if person_count > 0 and (now - ai_state["last_log_time"]) > 10.0:
+                    ai_state["last_log_time"] = now
+                    add_log(f"AI DETECTED: {person_count} PERSON(S)")
+
+                ok, enc = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, 80])
+                out_bytes = enc.tobytes() if ok else raw_data
+            except Exception as e:
+                print(f"YOLO inference error: {e}")
+                out_bytes = raw_data
+
+            with frame_condition:
+                latest_jpeg_frame = out_bytes
+                latest_frame_time = time.time()
+                latest_frame_seq += 1
+                frame_condition.notify_all()
+
+    t = threading.Thread(target=yolo_worker_loop, daemon=True)
+    t.start()
+
+init_yolo_worker()
+
 # =========================================================================
 # API DÀNH CHO ESP32-S3
 # =========================================================================
@@ -74,7 +190,7 @@ def device_status():
     data = request.get_json(silent=True) or {}
     device_state["pir"] = bool(data.get("pir", False))
     device_state["gas"] = bool(data.get("gas", False))
-    device_state["door_sensor"] = bool(data.get("door_sensor", False))
+    device_state["light"] = bool(data.get("light", False))
 
     door_now = bool(data.get("door", False))
     if device_state.get("door_unlocked") and not door_now:
@@ -95,61 +211,102 @@ def device_status():
 @app.route('/api/device/command', methods=['GET'])
 def device_command():
     snapshot = dict(device_commands)
-    device_commands["door"] = 0   # Reset lệnh mở cửa sau khi gửi cho ESP để tránh kích hoạt lại
+    snapshot.pop("servo", None)
+    # Consume a one-shot door command. Returning 0 here used to make the ESP32
+    # interpret an idle poll as an explicit lock command, closing the relay
+    # about one sync interval after RFID or web unlock.
+    device_commands["door"] = None
     return jsonify(snapshot)
+
+@app.route('/api/device/servo-command', methods=['GET'])
+def servo_command():
+    command = device_commands["servo"]
+    device_commands["servo"] = None
+    return jsonify({"servo": command})
 
 @app.route('/api/device/camera/upload', methods=['POST'])
 def camera_upload():
-    global latest_jpeg_frame, latest_frame_time
-    latest_jpeg_frame = request.data
-    latest_frame_time = time.time()
-    return jsonify({"status": "OK", "bytes": len(latest_jpeg_frame)})
+    global raw_jpeg_frame, raw_frame_seq
+    global latest_jpeg_frame, latest_frame_time, latest_frame_seq
+    data = request.data
+    with raw_condition:
+        raw_jpeg_frame = data
+        raw_frame_seq += 1
+        raw_condition.notify_all()
+
+    if not (ai_state["available"] and ai_state["enabled"]):
+        with frame_condition:
+            latest_jpeg_frame = data
+            latest_frame_time = time.time()
+            latest_frame_seq += 1
+            frame_condition.notify_all()
+    return jsonify({"status": "OK", "bytes": len(data)})
 
 @app.route('/api/device/rfid/check', methods=['POST'])
 def rfid_check():
     data = request.get_json(silent=True) or {}
     uid = data.get("uid", "").strip().upper()
-    authorized = uid in [c.get("uid", "").upper() for c in rfid_whitelist if isinstance(c, dict)]
-    if not authorized:  # chuyển tiếp dữ liệu cũ chỉ gồm UID
-        authorized = uid in [c.upper() for c in rfid_whitelist if isinstance(c, str)]
+    matched_card = None
+    for c in rfid_whitelist:
+        c_uid = (c.get("uid", "") if isinstance(c, dict) else c).strip().upper()
+        if c_uid == uid and uid:
+            matched_card = c
+            break
+    authorized = matched_card is not None
+    card_name = matched_card.get("name", "") if isinstance(matched_card, dict) else ""
     if authorized:
-        add_log(f"ACCESS GRANTED - UID: {uid}")
+        label = f"{card_name} ({uid})" if card_name else f"UID: {uid}"
+        add_log(f"ACCESS GRANTED - {label}")
         device_commands["door"] = 1
     else:
         add_log(f"ACCESS DENIED - UNKNOWN UID: {uid}")
-    return jsonify({"authorized": authorized})
+    return jsonify({"authorized": authorized, "name": card_name})
 
 @app.route('/api/device/rfid/enroll', methods=['POST'])
 def rfid_enroll():
+    global rfid_scan_result
     data = request.get_json(silent=True) or {}
     uid = data.get("uid", "").strip().upper()
-    global rfid_scan_result
-    rfid_scan_result = {"uid": uid, "name": rfid_pending_name}
-    return jsonify({"status": "RECEIVED"})
+    exists = any((c.get("uid", "") if isinstance(c, dict) else c).strip().upper() == uid for c in rfid_whitelist)
+    rfid_scan_result = {"uid": uid, "name": rfid_pending_name, "exists": exists}
+    add_log(f"RFID SCAN: {uid} ({'EXISTS' if exists else 'NEW'})")
+    return jsonify({"status": "RECEIVED", "exists": exists})
 
 @app.route('/api/web/rfid/scan', methods=['POST'])
 def web_rfid_scan():
-    global rfid_pending_name, rfid_scan_result
+    global rfid_pending_name, rfid_scan_result, rfid_scan_seq
     name = (request.get_json(silent=True) or {}).get("name", "").strip()
-    if not name: return jsonify({"status":"INVALID_NAME"}), 400
-    rfid_pending_name, rfid_scan_result = name, None
-    device_commands["rfid_scan"] = 1
-    return jsonify({"status":"OK"})
+    if not name:
+        return jsonify({"status": "INVALID_NAME"}), 400
+    rfid_pending_name = name
+    rfid_scan_result = None
+    rfid_scan_seq += 1
+    device_commands["rfid_scan"] = rfid_scan_seq
+    add_log(f"RFID REGISTER MODE: {name} (seq={rfid_scan_seq})")
+    return jsonify({"status": "OK", "seq": rfid_scan_seq})
 
 @app.route('/api/web/rfid/result', methods=['GET'])
 def web_rfid_result():
-    return jsonify(rfid_scan_result or {"status":"WAITING"})
+    return jsonify(rfid_scan_result or {"status": "WAITING"})
 
 @app.route('/api/web/rfid/confirm', methods=['POST'])
 def web_rfid_confirm():
     global rfid_pending_name, rfid_scan_result
-    data=request.get_json(silent=True) or {}; uid=data.get("uid","").strip().upper(); save=bool(data.get("save"))
+    data = request.get_json(silent=True) or {}
+    uid = data.get("uid", "").strip().upper()
+    save = bool(data.get("save"))
     if save and uid and rfid_pending_name:
-        if any((c.get("uid","") if isinstance(c,dict) else c).upper()==uid for c in rfid_whitelist):
-            return jsonify({"status":"EXISTS"})
-        rfid_whitelist.append({"uid":uid,"name":rfid_pending_name}); save_rfid_cards(rfid_whitelist); add_log(f"RFID ADDED: {rfid_pending_name} ({uid})")
-    rfid_pending_name=None; rfid_scan_result=None
-    return jsonify({"status":"OK"})
+        if any((c.get("uid", "") if isinstance(c, dict) else c).strip().upper() == uid for c in rfid_whitelist):
+            return jsonify({"status": "EXISTS"})
+        rfid_whitelist.append({"uid": uid, "name": rfid_pending_name})
+        save_rfid_cards(rfid_whitelist)
+        add_log(f"RFID ADDED: {rfid_pending_name} ({uid})")
+    else:
+        add_log("RFID REGISTER CANCELLED - DEFAULT MODE")
+    rfid_pending_name = None
+    rfid_scan_result = None
+    device_commands["rfid_scan"] = 0
+    return jsonify({"status": "OK"})
 
 # =========================================================================
 # API DÀNH CHO WEB DASHBOARD
@@ -165,13 +322,26 @@ def web_state():
         "rfid_cards": [({"uid":c,"name":""} if isinstance(c,str) else c) for c in rfid_whitelist],
         "logs": event_logs[:20],
         "has_camera": (latest_jpeg_frame is not None and (time.time() - latest_frame_time) < 15),
-        "frame_age": round(time.time() - latest_frame_time, 1) if latest_frame_time > 0 else -1
+        "frame_age": round(time.time() - latest_frame_time, 1) if latest_frame_time > 0 else -1,
+        "ai": {
+            "available": ai_state["available"],
+            "enabled": ai_state["enabled"],
+            "person_count": ai_state["person_count"]
+        }
     })
+
+@app.route('/api/web/ai/toggle', methods=['POST'])
+def web_ai_toggle():
+    ai_state["enabled"] = not ai_state["enabled"]
+    if not ai_state["enabled"]:
+        ai_state["person_count"] = 0
+    add_log(f"AI YOLO: {'ON' if ai_state['enabled'] else 'OFF'}")
+    return jsonify({"status": "OK", "enabled": ai_state["enabled"]})
 
 @app.route('/api/web/command', methods=['POST'])
 def web_command():
     data = request.get_json(silent=True) or {}
-    for key in ["fan", "lamp", "door", "buzzer", "rfid_enroll"]:
+    for key in ["fan", "lamp", "door", "servo", "buzzer", "rfid_enroll"]:
         if key in data:
             val = int(data[key])
             device_commands[key] = val
@@ -207,11 +377,19 @@ def web_rfid_delete():
 # =========================================================================
 
 def generate_mjpeg_stream():
+    last_seq = -1
     while True:
-        if latest_jpeg_frame:
-            yield (b'--frame\r\n'
-                   b'Content-Type: image/jpeg\r\n\r\n' + latest_jpeg_frame + b'\r\n')
-        time.sleep(0.08)
+        with frame_condition:
+            frame_condition.wait_for(lambda: latest_frame_seq != last_seq, timeout=2.0)
+            frame = latest_jpeg_frame
+            last_seq = latest_frame_seq
+        if frame:
+            header = (
+                b'--frame\r\n'
+                b'Content-Type: image/jpeg\r\n'
+                b'Content-Length: ' + str(len(frame)).encode() + b'\r\n\r\n'
+            )
+            yield header + frame + b'\r\n'
 
 @app.route('/stream')
 def video_stream():
@@ -541,7 +719,11 @@ HTML_DASHBOARD = """<!DOCTYPE html>
                 <div class="panel">
                     <div class="panel-header">
                         <span>Hình ảnh Camera</span>
-                        <span id="cam-info">Chờ tín hiệu</span>
+                        <span>
+                            <span id="ai-badge" style="margin-right: 8px;">AI: --</span>
+                            <button id="btn-ai-toggle" class="btn-del" onclick="toggleAI()" style="border: 1px solid #cccccc; padding: 1px 6px; margin-right: 8px; text-decoration: none; color: #000000;">[AI: Bật]</button>
+                            <span id="cam-info">Chờ tín hiệu</span>
+                        </span>
                     </div>
                     <div class="camera-container">
                         <img id="stream-img" class="camera-stream" alt="" onerror="handleImgError()" onload="handleImgLoad()" style="display: none;">
@@ -587,8 +769,8 @@ HTML_DASHBOARD = """<!DOCTYPE html>
                             <td class="sensor-value"><span id="val-gas" class="tag idle">An toàn</span></td>
                         </tr>
                         <tr>
-                            <td class="sensor-label">Cửa / Mưa</td>
-                            <td class="sensor-value"><span id="val-door-sensor" class="tag idle">Đóng</span></td>
+                            <td class="sensor-label">Ánh sáng</td>
+                            <td class="sensor-value"><span id="val-light" class="tag idle">Tối</span></td>
                         </tr>
                         <tr>
                             <td class="sensor-label">Thời gian hoạt động</td>
@@ -611,6 +793,10 @@ HTML_DASHBOARD = """<!DOCTYPE html>
                             <span>Cửa (Relay 2 - LE2)</span>
                             <span id="txt-door">[Đang khóa]</span>
                         </button>
+                        <button id="btn-servo" class="btn" onclick="triggerServo()">
+                            <span>Cửa sổ (Servo GPIO 14)</span>
+                            <span id="txt-servo">[Đang đóng]</span>
+                        </button>
                         <button id="btn-fan" class="btn" onclick="toggleActuator('fan')">
                             <span>Quạt (Relay 3 - LE3)</span>
                             <span id="txt-fan">[Tắt]</span>
@@ -630,7 +816,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
                     </div>
                     <div class="rfid-input-group">
                         <input id="input-uid" type="text" class="text-input" placeholder="Nhập tên người dùng">
-                        <button class="btn-action" onclick="addRfidCard()">Thêm</button>
+                        <button id="btn-rfid-add" class="btn-action" onclick="addRfidCard()">Thêm thẻ</button>
                     </div>
                     <ul id="rfid-list" class="rfid-list">
                         <li class="rfid-item"><span>Đang tải...</span></li>
@@ -691,7 +877,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
 
             updateTag('val-pir', dev.pir, 'Có người', 'Bình thường');
             updateTag('val-gas', dev.gas, 'Báo động', 'An toàn');
-            updateTag('val-door-sensor', dev.door_sensor, 'Mở', 'Đóng');
+            updateTag('val-light', dev.light, 'Sáng', 'Tối');
 
             // Controls
             currentDevState = dev;
@@ -702,6 +888,20 @@ HTML_DASHBOARD = """<!DOCTYPE html>
             updateBtn('btn-lamp', 'txt-lamp', currentCommands.lamp, '[Bật]', '[Tắt]');
             updateBtn('btn-buzzer', 'txt-buzzer', currentCommands.buzzer, '[Bật]', '[Tắt]');
             
+
+            // AI YOLO status
+            if (data.ai) {
+                const aiBadge = document.getElementById('ai-badge');
+                const btnAi = document.getElementById('btn-ai-toggle');
+                if (!data.ai.available) {
+                    aiBadge.innerText = 'AI: Chưa cài';
+                    btnAi.style.display = 'none';
+                } else {
+                    btnAi.style.display = 'inline-block';
+                    btnAi.innerText = data.ai.enabled ? '[AI: Bật]' : '[AI: Tắt]';
+                    aiBadge.innerText = data.ai.enabled ? `Người: ${data.ai.person_count}` : 'AI: Đang tắt';
+                }
+            }
 
             // Camera age & dynamic stream attach
             const img = document.getElementById('stream-img');
@@ -724,12 +924,17 @@ HTML_DASHBOARD = """<!DOCTYPE html>
             // RFID List
             const listEl = document.getElementById('rfid-list');
             document.getElementById('rfid-count').innerText = data.rfid_cards.length + ' thẻ';
-            listEl.innerHTML = data.rfid_cards.map(uid => `
-                <li class="rfid-item">
-                    <span>${uid}</span>
-                    <button class="btn-del" onclick="deleteRfidCard('${uid}')">[Xóa]</button>
-                </li>
-            `).join('');
+            listEl.innerHTML = data.rfid_cards.map(c => {
+                const uid = (typeof c === 'string') ? c : (c.uid || '');
+                const name = (typeof c === 'object' && c.name) ? c.name : '';
+                const label = name ? `${name} (${uid})` : uid;
+                return `
+                    <li class="rfid-item">
+                        <span>${label}</span>
+                        <button class="btn-del" onclick="deleteRfidCard('${uid}')">[Xóa]</button>
+                    </li>
+                `;
+            }).join('');
 
             // Logs
             const logBox = document.getElementById('log-box');
@@ -776,7 +981,27 @@ HTML_DASHBOARD = """<!DOCTYPE html>
 
         let doorTimer = null;
         let doorRemaining = 0;
+        let windowIsOpen = false;
         let currentDevState = null;
+
+        function triggerServo() {
+            if (windowIsOpen) {
+                windowIsOpen = false;
+                postCommand({ servo: 0 });
+                updateServoUI();
+                return;
+            }
+            postCommand({ servo: 1 });
+            windowIsOpen = true;
+            updateServoUI();
+        }
+
+        function updateServoUI() {
+            const btn = document.getElementById('btn-servo');
+            const txt = document.getElementById('txt-servo');
+            btn.className = windowIsOpen ? 'btn active' : 'btn';
+            txt.innerText = windowIsOpen ? '[Đang mở]' : '[Đang đóng]';
+        }
 
         function triggerDoor() {
             if (doorRemaining > 0) {
@@ -816,32 +1041,76 @@ HTML_DASHBOARD = """<!DOCTYPE html>
             }
         }
 
+        let rfidScanning = false;
+
         async function addRfidCard() {
+            if (rfidScanning) return;
             const input = document.getElementById('input-uid');
+            const btn = document.getElementById('btn-rfid-add');
             const name = input.value.trim();
-            if (!name) return alert('Vui lòng nhập tên.');
-            input.value = '';
-            await fetch('/api/web/rfid/scan', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({ name })
-            });
-            const poll = async () => {
-                const result = await (await fetch('/api/web/rfid/result')).json();
-                if (!result.uid) return setTimeout(poll, 700);
-                const cards = (await (await fetch('/api/web/state')).json()).rfid_cards;
-                const exists = cards.some(c => (typeof c === 'string' ? c : c.uid).toUpperCase() === result.uid.toUpperCase());
-                if (exists) {
-                    const again = confirm('Thẻ đã tồn tại. OK để quét lại, Cancel để kết thúc.');
-                    await fetch('/api/web/rfid/confirm', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:result.uid,save:false})});
-                    if (again) { await fetch('/api/web/rfid/scan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name})}); return poll(); }
-                    return;
-                }
-                const save = confirm(`Lưu tên “${name}” cho thẻ ${result.uid}?`);
-                await fetch('/api/web/rfid/confirm', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uid:result.uid,save})});
+            if (!name) return alert('Vui lòng nhập tên người dùng.');
+
+            rfidScanning = true;
+            btn.disabled = true;
+            btn.innerText = 'Đang chờ quét thẻ...';
+
+            const finishScan = () => {
+                rfidScanning = false;
+                btn.disabled = false;
+                btn.innerText = 'Thêm thẻ';
+                input.value = '';
                 fetchSystemState();
             };
-            poll();
+
+            try {
+                await fetch('/api/web/rfid/scan', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({ name })
+                });
+
+                const poll = async () => {
+                    if (!rfidScanning) return;
+                    const result = await (await fetch('/api/web/rfid/result')).json();
+                    if (!result.uid) return setTimeout(poll, 700);
+
+                    if (result.exists) {
+                        const again = confirm('Thẻ đã tồn tại!\\n\\nBấm OK để quét lại thẻ khác.\\nBấm Cancel để hủy và quay về chế độ mặc định.');
+                        if (again) {
+                            await fetch('/api/web/rfid/scan', {
+                                method: 'POST',
+                                headers: {'Content-Type': 'application/json'},
+                                body: JSON.stringify({ name })
+                            });
+                            return setTimeout(poll, 700);
+                        } else {
+                            await fetch('/api/web/rfid/confirm', {
+                                method: 'POST',
+                                headers: {'Content-Type': 'application/json'},
+                                body: JSON.stringify({ uid: result.uid, save: false })
+                            });
+                            finishScan();
+                            return;
+                        }
+                    }
+
+                    const save = confirm(`Bạn có muốn lưu ${name} vào mã thẻ ${result.uid} này không?`);
+                    await fetch('/api/web/rfid/confirm', {
+                        method: 'POST',
+                        headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({ uid: result.uid, save })
+                    });
+                    finishScan();
+                };
+                poll();
+            } catch (e) {
+                finishScan();
+            }
+        }
+
+        async function toggleAI() {
+            await fetch('/api/web/ai/toggle', { method: 'POST' });
+            fetchSystemState();
         }
 
         async function deleteRfidCard(uid) {
