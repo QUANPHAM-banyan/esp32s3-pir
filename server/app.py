@@ -8,6 +8,20 @@ app = Flask(__name__)
 
 # File lưu danh sách thẻ RFID
 RFID_DB_FILE = os.path.join(os.path.dirname(__file__), "rfid_cards.json")
+PIR_CONFIG_FILE = os.path.join(os.path.dirname(__file__), "pir_config.json")
+
+def load_pir_action():
+    try:
+        with open(PIR_CONFIG_FILE, "r") as f:
+            return int(json.load(f).get("action", 0))
+    except (OSError, ValueError, TypeError):
+        return 0
+
+def save_pir_action(action):
+    with open(PIR_CONFIG_FILE, "w") as f:
+        json.dump({"action": action}, f, indent=2)
+
+pir_action = load_pir_action()
 
 def load_rfid_cards():
     if os.path.exists(RFID_DB_FILE):
@@ -30,7 +44,7 @@ device_state = {
     "device_id": "esp32s3cam",
     "pir": False,
     "gas": False,
-    "light": False,
+    "rain": False,
     "door_unlocked": False,
     "fan": False,
     "lamp": False,
@@ -47,10 +61,10 @@ device_commands = {
     # None means there is no door command waiting for the ESP32. Door values
     # 0 and 1 are one-shot commands (lock now / unlock for the configured time).
     "door": None,
-    "servo": None,
     "buzzer": 0,
     "rfid_scan": 0
 }
+device_commands["pir_action"] = pir_action
 rfid_scan_seq = 0
 rfid_pending_name = None
 rfid_scan_result = None
@@ -188,9 +202,12 @@ init_yolo_worker()
 def device_status():
     global device_state
     data = request.get_json(silent=True) or {}
-    device_state["pir"] = bool(data.get("pir", False))
+    pir_now = bool(data.get("pir", False))
+    if pir_now != device_state["pir"]:
+        add_log(f"PIR: {'PHÁT HIỆN CHUYỂN ĐỘNG' if pir_now else 'KHÔNG CÒN CHUYỂN ĐỘNG'}")
+    device_state["pir"] = pir_now
     device_state["gas"] = bool(data.get("gas", False))
-    device_state["light"] = bool(data.get("light", False))
+    device_state["rain"] = bool(data.get("rain", False))
 
     door_now = bool(data.get("door", False))
     if device_state.get("door_unlocked") and not door_now:
@@ -211,18 +228,11 @@ def device_status():
 @app.route('/api/device/command', methods=['GET'])
 def device_command():
     snapshot = dict(device_commands)
-    snapshot.pop("servo", None)
     # Consume a one-shot door command. Returning 0 here used to make the ESP32
     # interpret an idle poll as an explicit lock command, closing the relay
     # about one sync interval after RFID or web unlock.
     device_commands["door"] = None
     return jsonify(snapshot)
-
-@app.route('/api/device/servo-command', methods=['GET'])
-def servo_command():
-    command = device_commands["servo"]
-    device_commands["servo"] = None
-    return jsonify({"servo": command})
 
 @app.route('/api/device/camera/upload', methods=['POST'])
 def camera_upload():
@@ -319,6 +329,7 @@ def web_state():
     return jsonify({
         "device": device_state,
         "commands": device_commands,
+        "pir_action": pir_action,
         "rfid_cards": [({"uid":c,"name":""} if isinstance(c,str) else c) for c in rfid_whitelist],
         "logs": event_logs[:20],
         "has_camera": (latest_jpeg_frame is not None and (time.time() - latest_frame_time) < 15),
@@ -329,6 +340,26 @@ def web_state():
             "person_count": ai_state["person_count"]
         }
     })
+
+@app.route('/api/web/pir-config', methods=['POST'])
+def web_pir_config():
+    global pir_action
+    data = request.get_json(silent=True) or {}
+    try:
+        action = int(data.get("action", 0))
+    except (ValueError, TypeError):
+        return jsonify({"status": "INVALID_ACTION"}), 400
+    if action not in (0, 1, 2, 3):
+        return jsonify({"status": "INVALID_ACTION"}), 400
+    try:
+        save_pir_action(action)
+    except OSError:
+        return jsonify({"status": "SAVE_FAILED"}), 500
+    pir_action = action
+    device_commands["pir_action"] = action
+    labels = {0: "TẮT", 1: "ĐÈN", 2: "QUẠT", 3: "CÒI"}
+    add_log(f"PIR ACTION SET: {labels[action]}")
+    return jsonify({"status": "OK", "action": action})
 
 @app.route('/api/web/ai/toggle', methods=['POST'])
 def web_ai_toggle():
@@ -341,7 +372,7 @@ def web_ai_toggle():
 @app.route('/api/web/command', methods=['POST'])
 def web_command():
     data = request.get_json(silent=True) or {}
-    for key in ["fan", "lamp", "door", "servo", "buzzer", "rfid_enroll"]:
+    for key in ["fan", "lamp", "door", "buzzer", "rfid_enroll"]:
         if key in data:
             val = int(data[key])
             device_commands[key] = val
@@ -502,6 +533,8 @@ HTML_DASHBOARD = """<!DOCTYPE html>
             justify-content: space-between;
             color: #222222;
         }
+        .pir-config-row { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 12px; }
+        .pir-config-row select { font: inherit; padding: 6px 8px; border: 1px solid #cccccc; background: #ffffff; }
 
         /* CAMERA */
         .camera-container {
@@ -699,6 +732,48 @@ HTML_DASHBOARD = """<!DOCTYPE html>
             overflow: hidden;
             text-overflow: ellipsis;
         }
+        body { background: #effdff; color: #164653; padding: clamp(14px, 3vw, 36px); font-size: 14px; }
+        .container { max-width: 1240px; }
+        header { border: 0; margin-bottom: 20px; padding: 0; }
+        .title { font-size: clamp(18px, 2.5vw, 28px); letter-spacing: 0; text-transform: none; }
+        .meta, .sensor-label, .log-box, .camera-placeholder { color: #397080; }
+        .grid { gap: 20px; align-items: start; }
+        @media (min-width: 850px) { .grid { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); } }
+        .grid > div { min-width: 0; }
+        .panel { background: #d7f5fa; border: 0; border-radius: 18px; padding: clamp(14px, 2vw, 24px); }
+        .panel-header { color: #175568; border: 0; padding: 0; margin-bottom: 16px; font-size: 13px; }
+        .camera-container { border: 0; border-radius: 12px; background: #bceaf2; }
+        .camera-overlay, .status-badge, .tag, .btn, .btn-action, .text-input,
+        .pir-config-row select, .rfid-list, .log-box { border: 0; border-radius: 9px; }
+        .camera-overlay, .status-badge.offline, .tag.idle, .btn, .btn-action,
+        .text-input, .pir-config-row select { background: #edfcff; color: #245768; }
+        .status-badge.online, .tag.active, .btn.active, .btn-action.active { background: #087e98; color: white; }
+        .sensor-table tr, .rfid-item, .log-line { border-color: #bee9f0; }
+        .sensor-table td { padding: 10px 0; }
+        .controls-grid { gap: 10px; }
+        .btn, .btn-action { padding: 12px; font-size: 13px; }
+        .btn:hover, .btn-action:hover { background: #b6eaf3; color: #164653; }
+        .log-box, .rfid-list { background: #e9fbfe; }
+        .log-box { max-height: 220px; padding: 12px; }
+        .text-input:focus, button:focus-visible, select:focus-visible { outline: 2px solid #087e98; outline-offset: 2px; }
+        @media (max-width: 480px) {
+            .controls-grid { grid-template-columns: 1fr; }
+            .meta { text-align: left; }
+            .panel-header, .pir-config-row { flex-wrap: wrap; }
+        }
+        * { border-radius: 0 !important; }
+        .sensor-tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; width: 66.667%; margin: 0 auto 12px; }
+        @media (max-width: 600px) { .sensor-tiles { width: 100%; } }
+        .sensor-tile { aspect-ratio: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; background: #edfcff; color: #164653; text-align: center; padding: 8px; min-width: 0; }
+        .sensor-tile > span { font-size: 13px; font-weight: 600; }
+        .sensor-tile strong { font-size: clamp(16px, 2.5vw, 28px); }
+        .sensor-tile strong.active, .sensor-tile strong.idle { background: transparent; color: inherit; border: 0; }
+        #humidity-drop { width: 34px; height: 41px; transform-origin: center; }
+        @media (min-width: 850px) {
+            .grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); }
+            .grid > div:first-child { grid-column: 2; grid-row: 1; }
+            .grid > div:nth-child(2) { grid-column: 1; grid-row: 1; }
+        }
     </style>
 </head>
 <body>
@@ -751,32 +826,32 @@ HTML_DASHBOARD = """<!DOCTYPE html>
                         <span>Cảm biến</span>
                         <span>Trực tiếp</span>
                     </div>
+                    <div class="sensor-tiles">
+                        <div id="temp-tile" class="sensor-tile"><span>Nhiệt độ</span><strong><span id="val-temp">--</span> °C</strong></div>
+                        <div class="sensor-tile"><span>Độ ẩm</span><svg id="humidity-drop" viewBox="0 0 40 48" aria-hidden="true"><path d="M20 2 C15 12 3 24 3 32 A17 15 0 0 0 37 32 C37 24 25 12 20 2Z" fill="#168cbb"/></svg><strong><span id="val-hum">--</span> %</strong></div>
+                        <div id="gas-tile" class="sensor-tile"><span>Khí gas (MQ-2)</span><strong id="val-gas">An toàn</strong></div>
+                        <div class="sensor-tile"><span>Cảm biến mưa</span><strong id="val-rain">Khô</strong></div>
+                    </div>
                     <table class="sensor-table">
                         <tr>
-                            <td class="sensor-label">Nhiệt độ</td>
-                            <td class="sensor-value"><span id="val-temp">--</span> °C</td>
-                        </tr>
-                        <tr>
-                            <td class="sensor-label">Độ ẩm</td>
-                            <td class="sensor-value"><span id="val-hum">--</span> %</td>
-                        </tr>
-                        <tr>
                             <td class="sensor-label">Chuyển động (PIR)</td>
-                            <td class="sensor-value"><span id="val-pir" class="tag idle">Bình thường</span></td>
-                        </tr>
-                        <tr>
-                            <td class="sensor-label">Khí gas (MQ-2)</td>
-                            <td class="sensor-value"><span id="val-gas" class="tag idle">An toàn</span></td>
-                        </tr>
-                        <tr>
-                            <td class="sensor-label">Ánh sáng</td>
-                            <td class="sensor-value"><span id="val-light" class="tag idle">Tối</span></td>
+                            <td class="sensor-value"><span id="val-pir" class="tag idle">Không phát hiện</span></td>
                         </tr>
                         <tr>
                             <td class="sensor-label">Thời gian hoạt động</td>
                             <td class="sensor-value"><span id="val-uptime">--</span> s</td>
                         </tr>
                     </table>
+                    <div class="pir-config-row">
+                        <label for="pir-action">Khi PIR phát hiện:</label>
+                        <select id="pir-action" onchange="savePirAction(this.value)">
+                            <option value="0">Không làm gì</option>
+                            <option value="1">Bật đèn</option>
+                            <option value="2">Bật quạt</option>
+                            <option value="3">Bật còi</option>
+                        </select>
+                    </div>
+                    <div style="font-size:11px;color:#666;margin-top:6px">Thiết bị tự tắt khi PIR không còn phát hiện chuyển động.</div>
                 </div>
 
                 <!-- ĐIỀU KHIỂN CÔNG TẮC -->
@@ -792,10 +867,6 @@ HTML_DASHBOARD = """<!DOCTYPE html>
                         <button id="btn-door" class="btn" onclick="triggerDoor()">
                             <span>Cửa (Relay 2 - LE2)</span>
                             <span id="txt-door">[Đang khóa]</span>
-                        </button>
-                        <button id="btn-servo" class="btn" onclick="triggerServo()">
-                            <span>Cửa sổ (Servo GPIO 14)</span>
-                            <span id="txt-servo">[Đang đóng]</span>
                         </button>
                         <button id="btn-fan" class="btn" onclick="toggleActuator('fan')">
                             <span>Quạt (Relay 3 - LE3)</span>
@@ -873,11 +944,18 @@ HTML_DASHBOARD = """<!DOCTYPE html>
             // Sensors
             document.getElementById('val-temp').innerText = dev.temp > 0 ? dev.temp.toFixed(1) : '--';
             document.getElementById('val-hum').innerText = dev.hum > 0 ? dev.hum.toFixed(1) : '--';
+            const tempLevel = Math.max(0, Math.min(1, (dev.temp - 20) / 20));
+            document.getElementById('temp-tile').style.background = dev.temp > 0 ? `hsl(${120 * (1 - tempLevel)} 65% 75%)` : '#edfcff';
+            const humidity = Math.max(0, Math.min(100, dev.hum || 0));
+            document.getElementById('humidity-drop').style.transform = `scale(${0.45 + humidity / 100 * 0.85})`;
+            document.getElementById('gas-tile').style.background = dev.gas ? '#ef7777' : '#a9e8b2';
             document.getElementById('val-uptime').innerText = dev.uptime ? dev.uptime : '--';
 
-            updateTag('val-pir', dev.pir, 'Có người', 'Bình thường');
-            updateTag('val-gas', dev.gas, 'Báo động', 'An toàn');
-            updateTag('val-light', dev.light, 'Sáng', 'Tối');
+            updateTag('val-gas', dev.gas, 'Nguy hiểm', 'An toàn');
+            updateTag('val-rain', dev.rain, 'Có mưa', 'Khô');
+            updateTag('val-pir', dev.pir, 'Có chuyển động', 'Không phát hiện');
+            const pirSelect = document.getElementById('pir-action');
+            if (document.activeElement !== pirSelect) pirSelect.value = String(data.pir_action ?? 0);
 
             // Controls
             currentDevState = dev;
@@ -974,6 +1052,20 @@ HTML_DASHBOARD = """<!DOCTYPE html>
             fetchSystemState();
         }
 
+        async function savePirAction(action) {
+            const response = await fetch('/api/web/pir-config', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({action: Number(action)})
+            });
+            if (!response.ok) {
+                alert('Không lưu được cấu hình PIR.');
+                fetchSystemState();
+                return;
+            }
+            fetchSystemState();
+        }
+
         function toggleActuator(name) {
             const current = currentCommands[name] || 0;
             postCommand({ [name]: current ? 0 : 1 });
@@ -981,27 +1073,7 @@ HTML_DASHBOARD = """<!DOCTYPE html>
 
         let doorTimer = null;
         let doorRemaining = 0;
-        let windowIsOpen = false;
         let currentDevState = null;
-
-        function triggerServo() {
-            if (windowIsOpen) {
-                windowIsOpen = false;
-                postCommand({ servo: 0 });
-                updateServoUI();
-                return;
-            }
-            postCommand({ servo: 1 });
-            windowIsOpen = true;
-            updateServoUI();
-        }
-
-        function updateServoUI() {
-            const btn = document.getElementById('btn-servo');
-            const txt = document.getElementById('txt-servo');
-            btn.className = windowIsOpen ? 'btn active' : 'btn';
-            txt.innerText = windowIsOpen ? '[Đang mở]' : '[Đang đóng]';
-        }
 
         function triggerDoor() {
             if (doorRemaining > 0) {
