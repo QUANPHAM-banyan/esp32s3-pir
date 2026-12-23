@@ -23,7 +23,6 @@
 #include "nvs.h"
 
 #include "driver/gpio.h"
-#include "driver/ledc.h"
 #include "driver/spi_master.h"
 #include "esp_camera.h"
 #include "esp_http_client.h"
@@ -46,9 +45,9 @@ static const char *TAG = "home_cam";
 #define PIN_BUZZER      48  // GPIO 48: Còi + LED tích hợp ESP32-S3-CAM
 
 // 2. Chân cảm biến đầu vào (Inputs)
-#define PIN_DOOR_SERVO  14  // GPIO 14: tín hiệu servo SG90
+#define PIN_PIR         14  // GPIO 14: ngõ ra OUT cảm biến PIR (thay servo)
 #define PIN_GAS         2   // GPIO 2:  Cảm biến khí gas (Digital - ngõ ra DO)
-#define PIN_LIGHT       1   // GPIO 1:  Cảm biến ánh sáng (ngõ ra digital)
+#define PIN_RAIN       1   // GPIO 1:  Cảm biến mưa (ngõ ra digital)
 #define PIN_DHT         19  // GPIO 19: Cảm biến nhiệt độ & độ ẩm DHT
 
 // 3. Chân giao tiếp SPI với Module RFID RC522
@@ -70,9 +69,10 @@ static spi_device_handle_t rfid_spi_handle = NULL;
 static char g_server_url[128] = DEFAULT_SERVER_URL;
 
 // Trạng thái các cảm biến
-static volatile bool g_pir_detected = false;
 static volatile bool g_gas_detected = false;
-static volatile bool g_light_detected = false;
+static volatile bool g_rain_detected = false;
+static volatile bool g_pir_detected = false;
+static volatile int g_pir_action = 0; // 0=off, 1=lamp, 2=fan, 3=buzzer
 static volatile float g_temperature = 28.5f;
 static volatile float g_humidity = 65.0f;
 
@@ -81,8 +81,8 @@ static volatile bool g_fan_on = false;
 static volatile bool g_fan_manual = false;
 static volatile bool g_door_unlocked = false;
 static volatile int64_t g_door_unlock_until = 0;
-static volatile int64_t g_servo_stop_at = 0;
 static volatile bool g_lamp_on = false;
+static volatile bool g_lamp_manual = false;
 static volatile bool g_buzzer_on = false;
 static volatile bool g_buzzer_manual_override = false;
 static volatile bool g_rfid_enroll_mode = false;
@@ -113,12 +113,9 @@ static void rfid_probe_task(void *pvParameters);
 static void rfid_task(void *pvParameters);
 static void relay_discovery_task(void *pvParameters);
 static void server_sync_task(void *pvParameters);
-static void servo_command_task(void *pvParameters);
-static void servo_boot_task(void *pvParameters);
 static void camera_stream_task(void *pvParameters);
 
 static void apply_relay_outputs(void);
-static void servo_set_duty(uint32_t duty);
 static void read_sensors(void);
 static inline void set_pin_state(gpio_num_t pin, uint32_t level);
 
@@ -154,25 +151,6 @@ static void apply_relay_outputs(void)
     set_pin_state(PIN_BUZZER, g_buzzer_on ? 1 : 0);
 }
 
-static void servo_set_duty(uint32_t duty)
-{
-    ESP_ERROR_CHECK(ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, duty));
-    ESP_ERROR_CHECK(ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1));
-}
-
-static void servo_boot_task(void *pvParameters)
-{
-    ESP_LOGI(TAG, "Startup servo sweep: CCW then return");
-    servo_set_duty(696); // CCW pulse, approximately 1.7 ms
-    vTaskDelay(pdMS_TO_TICKS(260));
-    servo_set_duty(614); // neutral/stop
-    vTaskDelay(pdMS_TO_TICKS(300));
-    servo_set_duty(532); // reverse pulse, approximately 1.3 ms
-    vTaskDelay(pdMS_TO_TICKS(260));
-    servo_set_duty(614); // neutral/stop at the starting position
-    vTaskDelete(NULL);
-}
-
 static void init_pins(void)
 {
     // Reset các chân output về trạng thái sạch (ngắt mọi chức năng RTC/ADC phụ)
@@ -197,9 +175,9 @@ static void init_pins(void)
     gpio_set_drive_capability(PIN_LAMP, GPIO_DRIVE_CAP_3);
     gpio_set_drive_capability(PIN_BUZZER, GPIO_DRIVE_CAP_3);
 
-    // GPIO14 điều khiển servo; chỉ cấu hình Gas là đầu vào kéo xuống.
+    // PIR và MQ-2 dùng đầu vào kéo xuống.
     gpio_config_t inputs_pd = {
-        .pin_bit_mask = (1ULL << PIN_GAS),
+        .pin_bit_mask = (1ULL << PIN_GAS) | (1ULL << PIN_PIR),
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_ENABLE,
@@ -207,27 +185,15 @@ static void init_pins(void)
     };
     ESP_ERROR_CHECK(gpio_config(&inputs_pd));
 
-    // Cấu hình các chân Input mức kéo lên (cảm biến sáng/tối, DHT)
+    // Cấu hình các chân Input mức kéo lên (cảm biến mưa, DHT)
     gpio_config_t inputs_pu = {
-        .pin_bit_mask = (1ULL << PIN_LIGHT) | (1ULL << PIN_DHT),
+        .pin_bit_mask = (1ULL << PIN_RAIN) | (1ULL << PIN_DHT),
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
     ESP_ERROR_CHECK(gpio_config(&inputs_pu));
-
-    ledc_timer_config_t servo_timer = {
-        .speed_mode = LEDC_LOW_SPEED_MODE, .duty_resolution = LEDC_TIMER_13_BIT,
-        .timer_num = LEDC_TIMER_1, .freq_hz = 50, .clk_cfg = LEDC_AUTO_CLK,
-    };
-    ESP_ERROR_CHECK(ledc_timer_config(&servo_timer));
-    ledc_channel_config_t servo_channel = {
-        .gpio_num = PIN_DOOR_SERVO, .speed_mode = LEDC_LOW_SPEED_MODE,
-        .channel = LEDC_CHANNEL_1, .intr_type = LEDC_INTR_DISABLE,
-        .timer_sel = LEDC_TIMER_1, .duty = 0, .hpoint = 0,
-    };
-    ESP_ERROR_CHECK(ledc_channel_config(&servo_channel));
 
     // Đặt mức logic ban đầu: tắt toàn bộ thiết bị (mức 0V)
     set_pin_state(PIN_BUZZER, 0); // GPIO 48
@@ -301,11 +267,13 @@ static bool read_dht_sensor(float *temp, float *hum)
 
 static void read_sensors(void)
 {
+    // Module PIR thường xuất HIGH khi phát hiện chuyển động.
+    g_pir_detected = (gpio_get_level(PIN_PIR) == 1);
     // MQ-2 sensor: ngõ ra D0 mức HIGH khi phát hiện khí gas
     g_gas_detected = (gpio_get_level(PIN_GAS) == 1);
 
     // Mặc định LOW là tối, HIGH là sáng (đổi mức nếu module của bạn đảo logic).
-    g_light_detected = (gpio_get_level(PIN_LIGHT) == 1);
+    g_rain_detected = (gpio_get_level(PIN_RAIN) == 1);
 
     // Đọc cảm biến nhiệt độ & độ ẩm (giãn chu kỳ 2 giây để tránh nghẽn CPU)
     static int64_t s_last_dht_read_us = 0;
@@ -606,8 +574,8 @@ static void init_wifi(void)
 
     wifi_config_t wifi_config = {
         .sta = {
-            .ssid = "Pham Minh Giang",
-            .password = "phamminhgiang",
+            .ssid = "AIThings",
+            .password = "12345678",
             .threshold.authmode = WIFI_AUTH_WPA2_PSK,
         },
     };
@@ -672,17 +640,14 @@ static void control_task(void *pvParameters)
             ESP_LOGI(TAG, "Door locked automatically after timeout");
         }
 
-        if (g_servo_stop_at > 0 && esp_timer_get_time() >= g_servo_stop_at) {
-            g_servo_stop_at = 0;
-            servo_set_duty(614); // khoảng 1.5 ms: neutral/stop, cần hiệu chỉnh nếu còn trôi
-        }
-
         // 2 & 3. Tự động + Thủ công cho Quạt và Còi
         // - Quạt: bật khi có lệnh thủ công HOẶC khí gas mức HIGH HOẶC nhiệt độ > 40.0°C
         // - Còi: bật khi có lệnh thủ công HOẶC khí gas mức HIGH
         bool auto_fan = g_gas_detected || (g_temperature > 40.0f);
-        g_fan_on = g_fan_manual || auto_fan;
-        g_buzzer_on = g_buzzer_manual_override || g_gas_detected;
+        bool pir_active = g_pir_detected;
+        g_fan_on = g_fan_manual || auto_fan || (g_pir_action == 2 && pir_active);
+        g_lamp_on = g_lamp_manual || (g_pir_action == 1 && pir_active);
+        g_buzzer_on = g_buzzer_manual_override || g_gas_detected || (g_pir_action == 3 && pir_active);
 
         apply_relay_outputs();
         vTaskDelay(pdMS_TO_TICKS(500));
@@ -951,11 +916,11 @@ static void server_sync_task(void *pvParameters)
         if (client != NULL) {
             // 1. Gửi POST JSON trạng thái cảm biến lên <g_server_url>/api/device/status
             int json_len = snprintf(post_data, sizeof(post_data),
-                "{\"device_id\":\"%s\",\"pir\":%s,\"gas\":%s,\"light\":%s,\"door\":%s,\"fan\":%s,\"lamp\":%s,\"temp\":%.1f,\"hum\":%.1f,\"uptime\":%lld}",
+                "{\"device_id\":\"%s\",\"pir\":%s,\"gas\":%s,\"rain\":%s,\"door\":%s,\"fan\":%s,\"lamp\":%s,\"temp\":%.1f,\"hum\":%.1f,\"uptime\":%lld}",
                 "esp32s3cam",
                 g_pir_detected ? "true" : "false",
                 g_gas_detected ? "true" : "false",
-                g_light_detected ? "true" : "false",
+                g_rain_detected ? "true" : "false",
                 g_door_unlocked ? "true" : "false",
                 g_fan_on       ? "true" : "false",
                 g_lamp_on      ? "true" : "false",
@@ -1001,11 +966,14 @@ static void server_sync_task(void *pvParameters)
                 int val = 0;
                 char *p;
                 if ((p = strstr(resp_buf, "\"lamp\":")) && sscanf(p, "\"lamp\":%d", &val) == 1) {
-                    bool new_lamp = (val != 0);
-                    if (new_lamp != g_lamp_on) {
-                        g_lamp_on = new_lamp;
-                        ESP_LOGI(TAG, "Lamp command: %s (Relay 1 - GPIO 47 / LE1)", g_lamp_on ? "ON" : "OFF");
+                    bool new_lamp_manual = (val != 0);
+                    if (new_lamp_manual != g_lamp_manual) {
+                        g_lamp_manual = new_lamp_manual;
+                        ESP_LOGI(TAG, "Lamp manual command: %s (Relay 1 - GPIO 47 / LE1)", g_lamp_manual ? "ON" : "OFF");
                     }
+                }
+                if ((p = strstr(resp_buf, "\"pir_action\":")) && sscanf(p, "\"pir_action\":%d", &val) == 1 && val >= 0 && val <= 3) {
+                    g_pir_action = val;
                 }
                 if ((p = strstr(resp_buf, "\"door\":")) && sscanf(p, "\"door\":%d", &val) == 1) {
                     if (val == 1) {
@@ -1019,10 +987,6 @@ static void server_sync_task(void *pvParameters)
                         apply_relay_outputs();
                         ESP_LOGI(TAG, "Door command: LOCKED (Relay 2 - GPIO 21 / LE2)");
                     }
-                }
-                if ((p = strstr(resp_buf, "\"servo\":")) && sscanf(p, "\"servo\":%d", &val) == 1 && val == 1) {
-                    servo_set_duty(696); // khoảng 1.7 ms: hướng ngược chiều kim đồng hồ
-                    g_servo_stop_at = esp_timer_get_time() + 260000LL;
                 }
                 if ((p = strstr(resp_buf, "\"fan\":")) && sscanf(p, "\"fan\":%d", &val) == 1) {
                     bool new_fan_manual = (val != 0);
@@ -1038,8 +1002,9 @@ static void server_sync_task(void *pvParameters)
                         ESP_LOGI(TAG, "Buzzer manual command: %s (GPIO 48 / Onboard LED)", g_buzzer_manual_override ? "ON" : "OFF");
                     }
                 }
-                g_fan_on = g_fan_manual || g_gas_detected || (g_temperature > 40.0f);
-                g_buzzer_on = g_buzzer_manual_override || g_gas_detected;
+                g_fan_on = g_fan_manual || g_gas_detected || (g_temperature > 40.0f) || (g_pir_action == 2 && g_pir_detected);
+                g_lamp_on = g_lamp_manual || (g_pir_action == 1 && g_pir_detected);
+                g_buzzer_on = g_buzzer_manual_override || g_gas_detected || (g_pir_action == 3 && g_pir_detected);
                 if ((p = strstr(resp_buf, "\"rfid_scan\":")) && sscanf(p, "\"rfid_scan\":%d", &val) == 1) {
                     if (val == 0) {
                         if (g_rfid_enroll_mode) {
@@ -1063,45 +1028,6 @@ static void server_sync_task(void *pvParameters)
         }
 
         vTaskDelay(pdMS_TO_TICKS(2000));
-    }
-}
-
-static void servo_command_task(void *pvParameters)
-{
-    char url[192];
-    char response[64];
-    http_resp_buf_t resp = { .buf = response, .len = 0, .max_len = sizeof(response) };
-    esp_http_client_config_t cfg = {
-        .url = g_server_url, .method = HTTP_METHOD_GET, .timeout_ms = 3000,
-        .event_handler = http_event_handler, .user_data = &resp,
-        .crt_bundle_attach = esp_crt_bundle_attach, .keep_alive_enable = true,
-    };
-    esp_http_client_handle_t client = esp_http_client_init(&cfg);
-    if (client == NULL) vTaskDelete(NULL);
-
-    while (true) {
-        xEventGroupWaitBits(s_wifi_event_group, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE, portMAX_DELAY);
-        snprintf(url, sizeof(url), "%s/api/device/servo-command?device_id=esp32s3cam", g_server_url);
-        memset(response, 0, sizeof(response));
-        resp.len = 0;
-        esp_http_client_set_url(client, url);
-        esp_http_client_set_user_data(client, &resp);
-        if (esp_http_client_perform(client) == ESP_OK) {
-            char *p = strstr(response, "\"servo\":");
-            int command = -1;
-            if (p && sscanf(p, "\"servo\":%d", &command) == 1) {
-                if (command == 1) {
-                    servo_set_duty(696); // khoảng 1.7 ms: hướng ngược chiều kim đồng hồ
-                    g_servo_stop_at = esp_timer_get_time() + 260000LL;
-                    ESP_LOGI(TAG, "Window servo opened manually");
-                } else if (command == 0) {
-                    servo_set_duty(532); // quay ngược về vị trí ban đầu
-                    g_servo_stop_at = esp_timer_get_time() + 260000LL;
-                    ESP_LOGI(TAG, "Window servo closed manually");
-                }
-            }
-        }
-        vTaskDelay(pdMS_TO_TICKS(250));
     }
 }
 
@@ -1217,7 +1143,6 @@ void app_main(void)
 
     // 2. Khởi tạo phần cứng và ngoại vi
     init_pins();          // Cấu hình chân GPIO Output & Input
-    xTaskCreatePinnedToCore(servo_boot_task, "servo_boot", 2048, NULL, 5, NULL, 1);
     init_rfid();          // Khởi tạo SPI và cấu hình module MFRC522
     init_camera();        // Khởi tạo camera OV2640
     init_wifi();          // Khởi tạo kết nối Wi-Fi Station
@@ -1238,8 +1163,6 @@ void app_main(void)
     xTaskCreatePinnedToCore(rfid_probe_task,      "rfid_probe",      2048,  NULL, 4, &s_rfid_probe_task_handle, 1);
     xTaskCreatePinnedToCore(relay_discovery_task, "relay_discovery", 4096,  NULL, 3, NULL, 0);
     xTaskCreatePinnedToCore(server_sync_task,     "server_sync",     8192,  NULL, 3, NULL, 0);
-    // HTTPS/TLS needs a larger stack than the lightweight GPIO/control tasks.
-    xTaskCreatePinnedToCore(servo_command_task,   "servo_command",  10240, NULL, 4, NULL, 0);
     xTaskCreatePinnedToCore(camera_stream_task,   "camera_stream",   12288, NULL, 5, NULL, 1);
 
     // Khởi tạo Hardware Timer kích hoạt kiểm tra sự kiện thẻ RFID (200ms/lần)
